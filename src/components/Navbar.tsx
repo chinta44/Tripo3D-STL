@@ -1,4 +1,5 @@
 import React from 'react';
+import { APP_VERSION } from '../version';
 import { 
   Printer, 
   ShieldCheck, 
@@ -29,11 +30,11 @@ export const Navbar: React.FC<NavbarProps> = ({ activeTab = 'single', onSelectTa
                   3Dプリント高精度STL変換スタジオ
                 </span>
                 <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[11px] font-mono font-black bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 shadow-sm">
-                  v2.5.0
+                  v{APP_VERSION}
                 </span>
                 <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                   <ShieldCheck className="w-3 h-3 mr-1" />
-                  完全水密ソリッド
+                  マニホールド検査付き
                 </span>
               </div>
               <p className="text-xs text-slate-400 hidden sm:block">

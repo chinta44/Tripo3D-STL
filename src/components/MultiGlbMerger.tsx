@@ -1,10 +1,10 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
+import { createConfiguredGLTFLoader, describeLoadError } from '../lib/loaders';
 import { 
   Download, 
   Box, 
@@ -174,8 +174,7 @@ export const MultiGlbMerger: React.FC = () => {
   // 2. Parse a single GLB buffer and convert to ModelItem
   const parseGlbBuffer = async (buffer: ArrayBuffer, fileName: string): Promise<ModelItem> => {
     await MeshoptDecoder.ready;
-    const loader = new GLTFLoader();
-    loader.setMeshoptDecoder(MeshoptDecoder);
+    const loader = createConfiguredGLTFLoader();
 
     return new Promise((resolve, reject) => {
       loader.parse(
@@ -264,7 +263,7 @@ export const MultiGlbMerger: React.FC = () => {
       }
     } catch (err: any) {
       console.error('File parsing error:', err);
-      setErrorMsg('モデル読み込みエラー: ' + (err.message || '破損または非対応フォーマットです'));
+      setErrorMsg('モデル読み込みエラー: ' + describeLoadError(err));
     } finally {
       setIsLoading(false);
       setProgressText('');
@@ -342,6 +341,11 @@ export const MultiGlbMerger: React.FC = () => {
     models.forEach((item) => {
       if (!item.visible) return;
 
+      // Pivot structure: the outer group carries placement + Y rotation, the
+      // inner clone carries the center offset. Rotation therefore pivots
+      // around the model's own horizontal center instead of the raw GLB
+      // origin (which is often offset from the model center).
+      const pivot = new THREE.Group();
       const clone = item.rawScene.clone(true);
       const rawH = item.originalSize.y || 1;
       const baseScale = (70 / rawH) * item.scaleMultiplier;
@@ -353,13 +357,15 @@ export const MultiGlbMerger: React.FC = () => {
       const scaledMinY = item.originalBbox.min.y * baseScale;
 
       clone.position.set(
-        -item.originalCenter.x * baseScale + posXmm,
+        -item.originalCenter.x * baseScale,
         -scaledMinY,
-        -item.originalCenter.z * baseScale + posZmm
+        -item.originalCenter.z * baseScale
       );
 
-      clone.rotation.y = (item.rotationY * Math.PI) / 180;
-      clone.updateMatrixWorld(true);
+      pivot.add(clone);
+      pivot.position.set(posXmm, 0, posZmm);
+      pivot.rotation.y = (item.rotationY * Math.PI) / 180;
+      pivot.updateMatrixWorld(true);
 
       if (renderMode !== 'texture') {
         clone.traverse((child) => {
@@ -371,11 +377,11 @@ export const MultiGlbMerger: React.FC = () => {
       }
 
       if (item.id === selectedModelId) {
-        const boxHelper = new THREE.BoxHelper(clone, 0x38bdf8);
+        const boxHelper = new THREE.BoxHelper(pivot, 0x38bdf8);
         group.add(boxHelper);
       }
 
-      group.add(clone);
+      group.add(pivot);
     });
   }, [models, selectedModelId, renderMode, filamentColor]);
 
@@ -391,6 +397,9 @@ export const MultiGlbMerger: React.FC = () => {
 
     const tempGroup = new THREE.Group();
     visibleModels.forEach((item) => {
+      // Same pivot structure as the viewport: rotation around the model's
+      // own center, so the export matches the preview placement exactly.
+      const pivot = new THREE.Group();
       const clone = item.rawScene.clone(true);
       const rawH = item.originalSize.y || 1;
       const baseScale = (70 / rawH) * item.scaleMultiplier;
@@ -401,14 +410,16 @@ export const MultiGlbMerger: React.FC = () => {
       const scaledMinY = item.originalBbox.min.y * baseScale;
 
       clone.position.set(
-        -item.originalCenter.x * baseScale + posXmm,
+        -item.originalCenter.x * baseScale,
         -scaledMinY,
-        -item.originalCenter.z * baseScale + posZmm
+        -item.originalCenter.z * baseScale
       );
 
-      clone.rotation.y = (item.rotationY * Math.PI) / 180;
-      clone.updateMatrixWorld(true);
-      tempGroup.add(clone);
+      pivot.add(clone);
+      pivot.position.set(posXmm, 0, posZmm);
+      pivot.rotation.y = (item.rotationY * Math.PI) / 180;
+      pivot.updateMatrixWorld(true);
+      tempGroup.add(pivot);
     });
 
     const totalBbox = new THREE.Box3().setFromObject(tempGroup);
@@ -496,7 +507,7 @@ export const MultiGlbMerger: React.FC = () => {
   const handleExportMergedStl = async () => {
     if (models.length === 0) return;
     setIsExporting(true);
-    setProgressText('複数モデルを1つの水密バイナリSTLに結合中...');
+    setProgressText('複数モデルを1つのバイナリSTLに結合中...');
 
     try {
       const mergedScene = buildMergedExportScene(false, combinedPrintHeightMm);

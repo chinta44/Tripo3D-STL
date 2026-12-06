@@ -1,6 +1,1 @@
-{
-  "name": "Meshy 3D Agent & 3Dプリント徹底ガイド・PC環境チェッカー",
-  "description": "GitHubのmeshy-dev/meshy-3d-agentの仕組み、無料での3Dプリントデータ出力可否、PC・GPU推奨スペック、完全ローカル生成AIとの比較と3Dプレビュー診断ツール。",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
+{"description":"Tripo3D / Meshy / Hi3D のGLBモデル（Meshopt・Draco・KTX2対応）を実寸スケールの3Dプリント用バイナリSTLとChrome AR用実寸GLBに変換するWebアプリ。複数GLB結合と猫・動物モーション付与も可能。","majorCapabilities":[],"name":"Tripo3D-STL変換スタジオ","requestFramePermissions":[]}

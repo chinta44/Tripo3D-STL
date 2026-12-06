@@ -1,10 +1,12 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
+import { createConfiguredGLTFLoader, describeLoadError } from '../lib/loaders';
+import { analyzeMeshManifold, computeMeshVolume, type ManifoldReport } from '../lib/meshAnalysis';
+import { APP_VERSION } from '../version';
 import { 
   Download, 
   Box, 
@@ -34,14 +36,21 @@ interface ModelMetrics {
   name: string;
   triangles: number;
   vertices: number;
-  isWatertight: boolean;
+  /** Result of the real manifold inspection (null while not yet inspected). */
+  manifold: ManifoldReport | null;
   stlSizeMb: number;
   glbSizeMb: number;
   widthMm: number;
   depthMm: number;
   heightMm: number;
+  /** Estimated from the mesh's real volume; a rough guide, not an exact value. */
   estimatedWeightGrams: number;
 }
+
+// Size guards (items: warn before heavy work, allow cancel)
+const MAX_FILE_SIZE_MB = 100;
+const MAX_TRIANGLES_FOR_AUTO_EXPORT = 5_000_000;
+const FETCH_TIMEOUT_MS = 120_000;
 
 interface TripoStandaloneAppProps {
   onSwitchToMerge?: () => void;
@@ -53,7 +62,11 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
   const [inputUrl, setInputUrl] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [progressText, setProgressText] = useState<string>('');
+  const [progressPct, setProgressPct] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [exportErrorMsg, setExportErrorMsg] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [stlSkipped, setStlSkipped] = useState<boolean>(false);
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
 
   // Model & Metrics state (No default model loaded)
@@ -89,6 +102,12 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
   const rawModelNameRef = useRef<string>('tripo_model');
   const originalMaterialsMap = useRef<Map<THREE.Mesh, THREE.Material | THREE.Material[]>>(new Map());
   const rawGlbBlobRef = useRef<Blob | null>(null);
+  // Fetch cancellation / export scheduling refs
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const exportTimerRef = useRef<number | null>(null);
+  const pendingExportRef = useRef<{ heightMm: number; arCm: number } | null>(null);
+  const skipStlExportRef = useRef<boolean>(false);
+  const rawTrianglesRef = useRef<number>(0);
 
   // Setup Three.js scene
   useEffect(() => {
@@ -214,8 +233,141 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
     });
   }, [renderMode, filamentColor]);
 
-  // Re-scale & re-export model when targetHeightMm or arHeightCm changes
-  const applyScalingAndExport = useCallback((heightMm: number, targetArCm: number = arHeightCm) => {
+  // Heavy exports (STL + AR GLB + inspection). Runs debounced after slider
+  // changes so dragging a slider does not re-generate a ~100MB STL per tick.
+  const runExports = useCallback((heightMm: number, targetArCm: number) => {
+    const rawScene = rawParsedSceneRef.current;
+    const scene = sceneRef.current;
+    if (!rawScene || !scene) return;
+
+    const bbox = new THREE.Box3().setFromObject(rawScene);
+    const size = new THREE.Vector3();
+    bbox.getSize(size);
+    const center = new THREE.Vector3();
+    bbox.getCenter(center);
+    const curHeight = size.y || 1;
+    const scale = heightMm / curHeight;
+
+    let totalTris = 0;
+    let totalVerts = 0;
+    rawScene.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const mesh = child as THREE.Mesh;
+        if (mesh.geometry) {
+          const geom = mesh.geometry;
+          totalVerts += geom.attributes.position ? geom.attributes.position.count : 0;
+          totalTris += geom.index ? geom.index.count / 3 : (geom.attributes.position ? geom.attributes.position.count / 3 : 0);
+        }
+      }
+    });
+
+    const finalWidth = parseFloat((size.x * scale).toFixed(1));
+    const finalDepth = parseFloat((size.z * scale).toFixed(1));
+
+    setIsExporting(true);
+    setExportErrorMsg(null);
+    setProgressText(skipStlExportRef.current ? 'AR用GLBを生成中...' : 'STLを生成中...');
+
+    // Let the progress label paint before the synchronous heavy work starts.
+    window.setTimeout(() => {
+      const errors: string[] = [];
+
+      // --- Binary STL (millimeters) + manifold inspection + real volume ---
+      let stlSize = 0;
+      let manifold: ManifoldReport | null = null;
+      let estWeight = 0;
+      if (!skipStlExportRef.current) {
+        try {
+          const exportScene = rawScene.clone(true);
+          exportScene.scale.set(scale, scale, scale);
+          exportScene.position.set(-center.x * scale, -bbox.min.y * scale, -center.z * scale);
+          exportScene.updateMatrixWorld(true);
+
+          const exporter = new STLExporter();
+          const stlData = exporter.parse(exportScene, { binary: true });
+          const blob = new Blob([stlData as BlobPart], { type: 'application/octet-stream' });
+          setGeneratedStlBlob(blob);
+          stlSize = parseFloat((blob.size / (1024 * 1024)).toFixed(2));
+
+          // Real inspection (never faked): edge usage over the welded mesh.
+          manifold = analyzeMeshManifold(exportScene);
+          // Weight estimate from the mesh's real volume (mm^3 -> cm^3),
+          // PLA density 1.24 g/cm^3 with a walls+infill fill factor.
+          // This is a rough guide, not an exact prediction.
+          const volumeCm3 = computeMeshVolume(exportScene) / 1000;
+          estWeight = parseFloat((volumeCm3 * 1.24 * 0.4).toFixed(1));
+        } catch (e: any) {
+          console.warn('STL export failed', e);
+          setGeneratedStlBlob(null);
+          errors.push(`STLの生成に失敗しました（${e?.message || 'メモリ不足の可能性があります'}）。高さを小さくするか、面数の少ないモデルでお試しください。`);
+        }
+      } else {
+        setGeneratedStlBlob(null);
+      }
+
+      setModelMetrics({
+        name: rawModelNameRef.current,
+        triangles: Math.round(totalTris),
+        vertices: totalVerts,
+        manifold,
+        stlSizeMb: stlSize,
+        glbSizeMb: 0,
+        widthMm: finalWidth,
+        depthMm: finalDepth,
+        heightMm: heightMm,
+        estimatedWeightGrams: estWeight,
+      });
+      setIsModelLoaded(true);
+
+      // --- AR GLB (meters; 1 unit = 1 meter per glTF spec) ---
+      try {
+        const targetArM = (targetArCm || 20) / 100;
+        const arScale = targetArM / curHeight;
+        const arClone = rawScene.clone(true);
+        arClone.scale.set(arScale, arScale, arScale);
+        arClone.position.set(-center.x * arScale, -bbox.min.y * arScale, -center.z * arScale);
+        arClone.updateMatrixWorld(true);
+
+        const gltfExporter = new GLTFExporter();
+        gltfExporter.parse(
+          arClone,
+          (result) => {
+            if (result instanceof ArrayBuffer) {
+              const blob = new Blob([result], { type: 'model/gltf-binary' });
+              setGeneratedGlbBlob(blob);
+              const glbSize = parseFloat((blob.size / (1024 * 1024)).toFixed(2));
+              setModelMetrics((prev) => (prev ? { ...prev, glbSizeMb: glbSize } : null));
+            } else {
+              setExportErrorMsg('AR用GLBの生成に失敗しました（バイナリ形式で結果が返りませんでした）。');
+            }
+            setIsExporting(false);
+            setProgressText('');
+          },
+          (err) => {
+            console.warn('GLTF export error:', err);
+            setGeneratedGlbBlob(null);
+            setExportErrorMsg((prev) => [prev, 'AR用GLBの生成に失敗しました。'].filter(Boolean).join(' '));
+            setIsExporting(false);
+            setProgressText('');
+          },
+          { binary: true }
+        );
+      } catch (e: any) {
+        console.warn('GLTF export failed', e);
+        setGeneratedGlbBlob(null);
+        errors.push('AR用GLBの生成に失敗しました。');
+        setIsExporting(false);
+        setProgressText('');
+      }
+
+      if (errors.length > 0) {
+        setExportErrorMsg(errors.join(' '));
+      }
+    }, 30);
+  }, []);
+
+  // Update the preview immediately; schedule the heavy exports (debounced).
+  const applyScalingAndExport = useCallback((heightMm: number, targetArCm: number = arHeightCm, immediate = false) => {
     const rawScene = rawParsedSceneRef.current;
     const scene = sceneRef.current;
     if (!rawScene || !scene) return;
@@ -241,20 +393,6 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
     cloned.position.set(-center.x * scale, -scaledMinY, -center.z * scale);
     cloned.updateMatrixWorld(true);
 
-    let totalTris = 0;
-    let totalVerts = 0;
-
-    cloned.traverse((child) => {
-      if ((child as THREE.Mesh).isMesh) {
-        const mesh = child as THREE.Mesh;
-        if (mesh.geometry) {
-          const geom = mesh.geometry;
-          totalVerts += geom.attributes.position ? geom.attributes.position.count : 0;
-          totalTris += geom.index ? geom.index.count / 3 : (geom.attributes.position ? geom.attributes.position.count / 3 : 0);
-        }
-      }
-    });
-
     scene.add(cloned);
     activeMeshGroupRef.current = cloned;
 
@@ -262,73 +400,50 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
       controlsRef.current.target.set(0, heightMm * 0.45, 0);
     }
 
-    // Export scaled binary STL for 3D printer (in millimeters)
-    let stlSize = 0;
-    try {
-      const exporter = new STLExporter();
-      const stlData = exporter.parse(cloned, { binary: true });
-      const blob = new Blob([stlData], { type: 'application/octet-stream' });
-      setGeneratedStlBlob(blob);
-      stlSize = parseFloat((blob.size / (1024 * 1024)).toFixed(2));
-    } catch (e) {
-      console.warn('STL export failed', e);
-    }
-
-    // Export standard decompressed GLB scaled in METERS for AR & glTF specification (1 unit = 1 meter)
-    // targetArCm is in centimeters (e.g. 10cm, 20cm, 50cm, 160cm)
-    // 160cm -> 1.60 meters height in glTF coordinates!
-    let glbSize = 0;
-    try {
-      const targetArM = (targetArCm || 20) / 100;
-      const arScale = targetArM / curHeight;
-
-      // Clean clone from rawScene
-      const arClone = rawScene.clone(true);
-      arClone.scale.set(arScale, arScale, arScale);
-      // Center horizontally on X/Z and place bottom exactly at Y = 0 (ground level)
-      arClone.position.set(
-        -center.x * arScale,
-        -bbox.min.y * arScale,
-        -center.z * arScale
-      );
-      arClone.updateMatrixWorld(true);
-
-      const gltfExporter = new GLTFExporter();
-      gltfExporter.parse(
-        arClone,
-        (result) => {
-          if (result instanceof ArrayBuffer) {
-            const blob = new Blob([result], { type: 'model/gltf-binary' });
-            setGeneratedGlbBlob(blob);
-            glbSize = parseFloat((blob.size / (1024 * 1024)).toFixed(2));
-            setModelMetrics((prev) => prev ? { ...prev, glbSizeMb: glbSize } : null);
-          }
-        },
-        (err) => console.warn('GLTF export error:', err),
-        { binary: true }
-      );
-    } catch (e) {
-      console.warn('GLTF export failed', e);
-    }
-
-    const finalWidth = parseFloat((size.x * scale).toFixed(1));
-    const finalDepth = parseFloat((size.z * scale).toFixed(1));
-    const estWeight = parseFloat(((finalWidth * finalDepth * heightMm * 0.00035)).toFixed(1));
-
-    setModelMetrics({
-      name: rawModelNameRef.current,
-      triangles: Math.round(totalTris),
-      vertices: totalVerts,
-      isWatertight: true,
-      stlSizeMb: stlSize || parseFloat(((totalTris * 50 + 84) / (1024 * 1024)).toFixed(2)),
-      glbSizeMb: glbSize || 15.0,
-      widthMm: finalWidth,
-      depthMm: finalDepth,
+    // Reflect the new dimensions in the metrics right away (export-derived
+    // fields are filled in by runExports when it finishes).
+    setModelMetrics((prev) => prev ? {
+      ...prev,
+      widthMm: parseFloat((size.x * scale).toFixed(1)),
+      depthMm: parseFloat((size.z * scale).toFixed(1)),
       heightMm: heightMm,
-      estimatedWeightGrams: estWeight,
-    });
-    setIsModelLoaded(true);
-  }, [arHeightCm]);
+    } : prev);
+
+    // Debounce: only regenerate STL/GLB once the slider settles (or now,
+    // for the initial load).
+    pendingExportRef.current = { heightMm, arCm: targetArCm };
+    if (exportTimerRef.current) {
+      window.clearTimeout(exportTimerRef.current);
+    }
+    exportTimerRef.current = window.setTimeout(() => {
+      const pending = pendingExportRef.current;
+      if (pending) runExports(pending.heightMm, pending.arCm);
+    }, immediate ? 0 : 600);
+  }, [arHeightCm, runExports]);
+
+  // Clear every trace of the previously loaded model so a failed load can
+  // never leave a stale STL/GLB downloadable under a new model's name.
+  const resetModelState = useCallback(() => {
+    if (exportTimerRef.current) {
+      window.clearTimeout(exportTimerRef.current);
+      exportTimerRef.current = null;
+    }
+    pendingExportRef.current = null;
+    setGeneratedStlBlob(null);
+    setGeneratedGlbBlob(null);
+    setModelMetrics(null);
+    setIsModelLoaded(false);
+    setExportErrorMsg(null);
+    setStlSkipped(false);
+    skipStlExportRef.current = false;
+    rawGlbBlobRef.current = null;
+    rawParsedSceneRef.current = null;
+    rawTrianglesRef.current = 0;
+    if (sceneRef.current && activeMeshGroupRef.current) {
+      sceneRef.current.remove(activeMeshGroupRef.current);
+      activeMeshGroupRef.current = null;
+    }
+  }, []);
 
   // Handle Height change from UI (3D printer mm)
   const handleHeightChange = (newHeight: number) => {
@@ -364,10 +479,12 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
     }
   };
 
-  // Parse GLB buffer with MeshoptDecoder
+  // Parse GLB buffer (Meshopt / Draco / KTX2 aware loader)
   const processGlbFileBuffer = async (buffer: ArrayBuffer, modelName: string) => {
+    resetModelState();
     setIsLoading(true);
     setProgressText('Meshopt WebAssembly 解凍中...');
+    setProgressPct(null);
     setErrorMsg(null);
 
     try {
@@ -379,8 +496,7 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
       await MeshoptDecoder.ready;
       setProgressText('3Dジオメトリ & トポロジー解析中...');
 
-      const loader = new GLTFLoader();
-      loader.setMeshoptDecoder(MeshoptDecoder);
+      const loader = createConfiguredGLTFLoader(rendererRef.current);
 
       loader.parse(
         buffer,
@@ -391,15 +507,33 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
 
           // Save original materials
           originalMaterialsMap.current.clear();
+          let triCount = 0;
           gltf.scene.traverse((child) => {
             if ((child as THREE.Mesh).isMesh) {
               const mesh = child as THREE.Mesh;
               originalMaterialsMap.current.set(mesh, mesh.material);
+              if (mesh.geometry) {
+                const geom = mesh.geometry;
+                triCount += geom.index ? geom.index.count / 3 : (geom.attributes.position ? geom.attributes.position.count / 3 : 0);
+              }
             }
           });
+          rawTrianglesRef.current = Math.round(triCount);
 
-          setProgressText('水密ソリッドSTL生成中...');
-          applyScalingAndExport(targetHeightMm, arHeightCm);
+          // Very large meshes make STL generation heavy; confirm first and
+          // let the user skip STL generation (preview/GLB still available).
+          if (triCount > MAX_TRIANGLES_FOR_AUTO_EXPORT) {
+            const proceed = window.confirm(
+              `このモデルは約${Math.round(triCount).toLocaleString()}面あります。STL生成に数十秒〜数分かかり、メモリ不足で失敗する場合があります。STLを生成しますか？（キャンセルするとプレビューとAR用GLBのみ生成します）`
+            );
+            if (!proceed) {
+              skipStlExportRef.current = true;
+              setStlSkipped(true);
+            }
+          }
+
+          setProgressText('STLを生成中...');
+          applyScalingAndExport(targetHeightMm, arHeightCm, true);
 
           setIsLoading(false);
           setProgressText('');
@@ -408,22 +542,35 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
           console.error('GLTF parse error:', error);
           setIsLoading(false);
           setProgressText('');
-          setErrorMsg('モデルデータの解析に失敗しました。ファイルが破損しているか、非対応の形式です。');
+          setErrorMsg(describeLoadError(error));
         }
       );
     } catch (err: any) {
       console.error(err);
       setIsLoading(false);
       setProgressText('');
-      setErrorMsg(`エラーが発生しました: ${err.message || 'Meshopt解凍エラー'}`);
+      setErrorMsg(describeLoadError(err));
     }
   };
 
-  // Load from URL
+  // Cancel an in-flight URL fetch
+  const handleCancelFetch = () => {
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+    }
+  };
+
+  // Load from URL (progress %, timeout and cancellation supported)
   const loadModelFromUrl = async (url: string, name: string) => {
+    resetModelState();
     setIsLoading(true);
     setProgressText('3Dモデルデータを取得中...');
+    setProgressPct(0);
     setErrorMsg(null);
+
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    const timeoutId = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
     try {
       let fetchUrl = url;
@@ -431,15 +578,17 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
         fetchUrl = `/api/proxy-model?url=${encodeURIComponent(url)}`;
       }
 
-      let res = await fetch(fetchUrl);
+      const res = await fetch(fetchUrl, { signal: controller.signal });
 
       if (!res.ok) {
         // Fallback: If proxy returned 404 (e.g. running on Vercel without serverless route) and target is direct model URL, try client-side direct fetch
         if (res.status === 404 && url.match(/\.(glb|gltf)(\?|$)/i)) {
           try {
-            const directResp = await fetch(url);
+            const directResp = await fetch(url, { signal: controller.signal });
             if (directResp.ok) {
               const buf = await directResp.arrayBuffer();
+              window.clearTimeout(timeoutId);
+              fetchAbortRef.current = null;
               await processGlbFileBuffer(buf, name);
               return;
             }
@@ -462,24 +611,67 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
         throw new Error(errMsg);
       }
 
-      const buf = await res.arrayBuffer();
+      // Stream the body so we can show download progress.
+      const totalBytes = Number(res.headers.get('Content-Length')) || 0;
+      let buf: ArrayBuffer;
+      if (res.body && totalBytes > 0) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            received += value.byteLength;
+            setProgressPct(Math.min(99, Math.floor((received / totalBytes) * 100)));
+          }
+        }
+        const merged = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        buf = merged.buffer;
+      } else {
+        buf = await res.arrayBuffer();
+      }
+      setProgressPct(100);
+      window.clearTimeout(timeoutId);
+      fetchAbortRef.current = null;
       await processGlbFileBuffer(buf, name);
     } catch (err: any) {
+      window.clearTimeout(timeoutId);
+      fetchAbortRef.current = null;
       console.error(err);
       setIsLoading(false);
       setProgressText('');
-      setErrorMsg(
-        err.message ||
-        '通信がブロックされたか、URLの有効期限が切れています。PCでChromeのアドレスバーに貼って保存したGLBを、上の点線枠にドラッグ＆ドロップすると0秒で確実に変換できます！'
-      );
+      setProgressPct(null);
+      if (err?.name === 'AbortError') {
+        setErrorMsg('取得をキャンセルしました（タイムアウトの場合は、時間をおいて再試行するか、GLBファイルを直接ドロップしてください）。');
+      } else {
+        setErrorMsg(
+          err.message ||
+          '通信がブロックされたか、URLの有効期限が切れています。PCでChromeのアドレスバーに貼って保存したGLBを、上の点線枠にドラッグ＆ドロップすると確実に変換できます！'
+        );
+      }
     }
   };
 
-  // File Upload Handlers
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
+  // Shared file intake: extension check + size warning before reading.
+  const loadFileWithChecks = (file: File) => {
+    if (!file.name.match(/\.(glb|gltf)$/i)) {
+      setErrorMsg(`「${file.name}」は対応形式ではありません。読み込めるのは .glb / .gltf ファイルのみです（STLやOBJは読み込めません）。`);
+      return;
+    }
+    const sizeMb = file.size / (1024 * 1024);
+    if (sizeMb > MAX_FILE_SIZE_MB) {
+      const proceed = window.confirm(
+        `ファイルサイズが ${sizeMb.toFixed(0)}MB あります。読み込み・変換に時間がかかり、端末によってはメモリ不足になる場合があります。続行しますか？`
+      );
+      if (!proceed) return;
+    }
     const baseName = file.name.replace(/\.[^/.]+$/, '');
     const reader = new FileReader();
     reader.onload = async (event) => {
@@ -488,7 +680,18 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
         await processGlbFileBuffer(buffer, baseName);
       }
     };
+    reader.onerror = () => {
+      setErrorMsg('ファイルの読み込みに失敗しました。');
+    };
     reader.readAsArrayBuffer(file);
+  };
+
+  // File Upload Handlers
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    loadFileWithChecks(file);
+    e.target.value = '';
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -496,16 +699,7 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
     setIsDragOver(false);
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
-
-    const baseName = file.name.replace(/\.[^/.]+$/, '');
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      const buffer = event.target?.result as ArrayBuffer;
-      if (buffer) {
-        await processGlbFileBuffer(buffer, baseName);
-      }
-    };
-    reader.readAsArrayBuffer(file);
+    loadFileWithChecks(file);
   };
 
   // Download STL
@@ -514,7 +708,7 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
     const url = URL.createObjectURL(generatedStlBlob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${modelMetrics?.name || 'model'}_${targetHeightMm}mm_watertight.stl`;
+    a.download = `${modelMetrics?.name || 'model'}_${targetHeightMm}mm.stl`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -560,7 +754,7 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
               </span>
               <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                100%穴なし完全水密ソリッド
+                マニホールド検査付き変換
               </span>
               <span className="px-3 py-1 rounded-full text-xs font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
                 Bambu Lab / Cura / OrcaSlicer 直行
@@ -572,12 +766,12 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
                 AI 3Dモデル → 高精度STL / GLB変換スタジオ
               </h1>
               <span className="inline-flex items-center px-2.5 py-0.5 rounded-lg text-xs font-mono font-black bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 shadow-sm">
-                v2.3.0
+                v{APP_VERSION}
               </span>
             </div>
 
             <p className="text-sm sm:text-base text-slate-300 max-w-3xl leading-relaxed">
-              Tripo3D、Meshy、Hi3D (hi3d.ai) のURLを貼るだけで3Dデータを自動抽出＆解凍。スライサーで空洞・浮動領域警告が起きない<strong className="text-emerald-300 font-semibold">「穴のない完全ソリッドな3Dプリント用バイナリSTL」</strong>と<strong className="text-cyan-300 font-semibold">「テクスチャ付き標準GLB」</strong>を自動生成します。
+              Tripo3D、Meshy、Hi3D (hi3d.ai) のURLを貼るだけで3Dデータを自動抽出＆解凍。メッシュを実寸スケールに変換した<strong className="text-emerald-300 font-semibold">「3Dプリント用バイナリSTL」</strong>と<strong className="text-cyan-300 font-semibold">「テクスチャ付き標準GLB」</strong>を自動生成します。変換後にマニホールド検査（穴・非多様体の有無）の結果も表示します（本アプリはメッシュの修復は行いません）。
             </p>
           </div>
 
@@ -596,8 +790,8 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
               <div className="text-left">
                 <div className="leading-tight">
                   {isModelLoaded && modelMetrics
-                    ? `完全水密STLを保存 (${modelMetrics.stlSizeMb} MB)`
-                    : '完全水密STLを保存'}
+                    ? `STLを保存 (${modelMetrics.stlSizeMb} MB)`
+                    : 'STLを保存'}
                 </div>
                 {isModelLoaded && modelMetrics && (
                   <div className="text-[10px] opacity-75 font-normal">
@@ -763,8 +957,28 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
             {isLoading && (
               <div className="absolute inset-0 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center z-20">
                 <RefreshCw className="w-10 h-10 text-cyan-400 animate-spin mb-4" />
-                <p className="text-sm font-bold text-white mb-1">{progressText || '処理中...'}</p>
-                <p className="text-xs text-cyan-300/80">WebAssemblyで高密度メッシュを解凍・水密化しています</p>
+                <p className="text-sm font-bold text-white mb-1">
+                  {progressText || '処理中...'}
+                  {progressPct !== null && <span className="ml-2 font-mono text-cyan-300">{progressPct}%</span>}
+                </p>
+                <p className="text-xs text-cyan-300/80">WebAssemblyで高密度メッシュを解凍しています</p>
+                {progressPct !== null && (
+                  <button
+                    type="button"
+                    onClick={handleCancelFetch}
+                    className="mt-4 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-600 transition cursor-pointer"
+                  >
+                    取得をキャンセル
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Exporting Indicator (debounced STL/GLB regeneration) */}
+            {!isLoading && isExporting && (
+              <div className="absolute top-4 right-4 z-10 flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900/90 border border-cyan-500/40 text-[11px] text-cyan-300 backdrop-blur-md">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <span>{progressText || '生成中...'}</span>
               </div>
             )}
 
@@ -812,7 +1026,7 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
               <span className="text-base font-black text-white mt-0.5 block">
                 {modelMetrics ? `${modelMetrics.triangles.toLocaleString()} 面` : '---'}
               </span>
-              <span className="text-[10px] text-cyan-400 font-medium">高密度マニホールド</span>
+              <span className="text-[10px] text-cyan-400 font-medium">元メッシュのまま変換</span>
             </div>
 
             <div className="bg-slate-950/80 p-3.5 rounded-2xl border border-slate-800/80">
@@ -828,20 +1042,70 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
               <span className="text-base font-black text-white mt-0.5 block">
                 {modelMetrics ? `約 ${modelMetrics.estimatedWeightGrams} g` : '---'}
               </span>
-              <span className="text-[10px] text-slate-400">PLA 15%インフィル</span>
+              <span className="text-[10px] text-slate-400">実体積ベースの目安（PLA・壁+15%インフィル想定）</span>
             </div>
 
             <div className="bg-slate-950/80 p-3.5 rounded-2xl border border-slate-800/80">
-              <span className="text-[11px] font-medium text-slate-400 block">水密ソリッド判定</span>
-              <div className="flex items-center gap-1.5 mt-0.5">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span className="text-sm font-black text-emerald-300">
-                  {modelMetrics ? '100% 密閉' : '待機中'}
-                </span>
-              </div>
-              <span className="text-[10px] text-emerald-400/80">浮動面・穴なし</span>
+              <span className="text-[11px] font-medium text-slate-400 block">マニホールド検査</span>
+              {!modelMetrics || !modelMetrics.manifold ? (
+                <>
+                  <div className="flex items-center gap-1.5 mt-0.5">
+                    <span className="text-sm font-black text-slate-300">
+                      {modelMetrics ? '未検査' : '待機中'}
+                    </span>
+                  </div>
+                  <span className="text-[10px] text-slate-500">STL生成時に検査します</span>
+                </>
+              ) : modelMetrics.manifold.closed ? (
+                <>
+                  <div className="flex items-center gap-1.5 mt-0.5">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span className="text-sm font-black text-emerald-300">閉じたメッシュ</span>
+                  </div>
+                  <span className="text-[10px] text-emerald-400/80">穴・非多様体なし（実測）</span>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center gap-1.5 mt-0.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span className="text-sm font-black text-amber-300">要確認</span>
+                  </div>
+                  <span className="text-[10px] text-amber-400/80">
+                    穴 {modelMetrics.manifold.boundaryEdges.toLocaleString()} 辺 / 非多様体 {modelMetrics.manifold.nonManifoldEdges.toLocaleString()} 辺
+                  </span>
+                </>
+              )}
             </div>
           </div>
+
+          {/* Export Error / STL Skipped Notices */}
+          {exportErrorMsg && (
+            <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+              <span className="leading-relaxed">{exportErrorMsg}</span>
+            </div>
+          )}
+          {stlSkipped && isModelLoaded && (
+            <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs flex flex-col sm:flex-row sm:items-center gap-2.5">
+              <div className="flex items-start gap-2.5 flex-1">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                <span className="leading-relaxed">
+                  面数が多いためSTL生成をスキップしました（約{rawTrianglesRef.current.toLocaleString()}面）。プレビューとAR用GLBは利用できます。
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  skipStlExportRef.current = false;
+                  setStlSkipped(false);
+                  runExports(targetHeightMm, arHeightCm);
+                }}
+                className="px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-bold border border-amber-500/40 transition cursor-pointer shrink-0"
+              >
+                それでもSTLを生成
+              </button>
+            </div>
+          )}
 
           {/* Quick Download Action Banner (Both STL & GLB) */}
           {isModelLoaded && (
@@ -862,7 +1126,7 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
                   className="flex-1 sm:flex-none py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-black text-xs shadow-md transition flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
-                  <span>水密STL保存 ({modelMetrics?.stlSizeMb}MB)</span>
+                  <span>STL保存 ({modelMetrics?.stlSizeMb}MB)</span>
                 </button>
 
                 <button
@@ -1143,7 +1407,7 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
             </div>
 
             <p className="text-xs text-slate-400 leading-relaxed">
-              Tripo3D、Meshy、Hi3D (hi3d.ai) のWebページURLや共有リンクをそのまま貼り付けて直接変換できます。サーバー側で3Dモデルデータを自動検出し、高精度に水密STL化します。
+              Tripo3D、Meshy、Hi3D (hi3d.ai) のWebページURLや共有リンクをそのまま貼り付けて直接変換できます。サーバー側で3Dモデルデータを自動検出し、実寸スケールのSTLに変換します。
             </p>
 
             <div className="space-y-3">
@@ -1166,7 +1430,7 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
                 className="w-full py-3 px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs shadow-md transition disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
               >
                 <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
-                <span>URLから自動抽出・水密STL変換</span>
+                <span>URLから自動抽出・STL変換</span>
               </button>
             </div>
 
@@ -1310,7 +1574,7 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
                 <span className="text-emerald-400">Q2.</span> Bambu Studioで「空のレイヤーがある」「浮動領域」と警告が出る原因は？
               </h4>
               <p className="text-slate-400 pl-6">
-                ファイル容量を下げるために単純な「三角形のスキップ間引き」を行うと、表面に無数の微小な穴（スイスチーズ現象）が空いてしまいます。3Dプリンターのスライサーは「中身が詰まった密閉立体（Manifold）」を前提に計算するため、穴から内部が露出して警告が出ます。本アプリではトポロジー幾何学を維持したまま完全密閉ソリッドを実現します。
+                ファイル容量を下げるために単純な「三角形のスキップ間引き」を行うと、表面に無数の微小な穴（スイスチーズ現象）が空いてしまいます。3Dプリンターのスライサーは「中身が詰まった密閉立体（Manifold）」を前提に計算するため、穴から内部が露出して警告が出ます。なお本アプリはメッシュの修復・穴埋めは行わず、形式変換とスケールのみを行います。読み込み後に「マニホールド検査」の結果（穴・非多様体の有無）を表示するので、問題がある場合はスライサーの自動修復機能などで修復してください。
               </p>
             </div>
 

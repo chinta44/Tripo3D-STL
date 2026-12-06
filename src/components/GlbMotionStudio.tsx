@@ -1,9 +1,9 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
+import { createConfiguredGLTFLoader, describeLoadError } from '../lib/loaders';
 import { 
   Download, 
   Box, 
@@ -48,6 +48,11 @@ export const GlbMotionStudio: React.FC = () => {
   const [motionSpeed, setMotionSpeed] = useState<number>(1.0);
   const [motionIntensity, setMotionIntensity] = useState<number>(1.0);
 
+  // Whether the loaded model has named part nodes (Cat_Leg_* / Cat_Head_Node)
+  // that the joint-linked presets can actually drive. Only the bundled
+  // sample cat (or a model built with the same node names) has them.
+  const [hasPartRig, setHasPartRig] = useState<boolean>(false);
+
   // Embedded Animations in loaded GLB (e.g. from Tripo Rig & Animate or Mixamo)
   const [embeddedClips, setEmbeddedClips] = useState<THREE.AnimationClip[]>([]);
   const [selectedEmbeddedClipName, setSelectedEmbeddedClipName] = useState<string | null>(null);
@@ -67,6 +72,9 @@ export const GlbMotionStudio: React.FC = () => {
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
+  // Playback speed read by the render loop via ref, so changing the speed
+  // slider does not tear down and recreate the WebGL renderer.
+  const motionSpeedRef = useRef<number>(1.0);
   const activeActionRef = useRef<THREE.AnimationAction | null>(null);
   const rawGlbSceneRef = useRef<THREE.Group | null>(null);
   const animatedGroupRef = useRef<THREE.Group | null>(null);
@@ -562,7 +570,7 @@ export const GlbMotionStudio: React.FC = () => {
       animId = requestAnimationFrame(animate);
       const delta = clockRef.current.getDelta();
       if (mixerRef.current) {
-        mixerRef.current.update(delta * motionSpeed);
+        mixerRef.current.update(delta * motionSpeedRef.current);
       }
       controls.update();
       renderer.render(scene, camera);
@@ -583,6 +591,11 @@ export const GlbMotionStudio: React.FC = () => {
       window.removeEventListener('resize', handleResize);
       renderer.dispose();
     };
+  }, []);
+
+  // Keep the render loop's speed in sync without recreating the renderer.
+  useEffect(() => {
+    motionSpeedRef.current = motionSpeed;
   }, [motionSpeed]);
 
   // 3. Build & Apply Rigged Animation to Loaded Scene
@@ -673,8 +686,7 @@ export const GlbMotionStudio: React.FC = () => {
 
     try {
       await MeshoptDecoder.ready;
-      const loader = new GLTFLoader();
-      loader.setMeshoptDecoder(MeshoptDecoder);
+      const loader = createConfiguredGLTFLoader(rendererRef.current);
 
       loader.parse(
         buffer,
@@ -682,6 +694,15 @@ export const GlbMotionStudio: React.FC = () => {
         (gltf) => {
           rawGlbSceneRef.current = gltf.scene;
           setModelName(name.replace(/\.[^/.]+$/, '').replace(/_meshopt$/i, ''));
+
+          // Detect named part nodes the joint-linked presets can drive.
+          let partRig = false;
+          gltf.scene.traverse((child) => {
+            if (/^Cat_(Leg_(FL|FR|BL|BR)|Head_Node)$/.test(child.name)) {
+              partRig = true;
+            }
+          });
+          setHasPartRig(partRig);
 
           // Detect embedded skeletal animations (e.g. from Tripo Auto-Rig or Mixamo)
           if (gltf.animations && gltf.animations.length > 0) {
@@ -697,16 +718,19 @@ export const GlbMotionStudio: React.FC = () => {
           setIsModelLoaded(true);
           setIsLoading(false);
           setProgressText('');
-          applyMotionToScene();
+          // NOTE: applyMotionToScene is intentionally not called here —
+          // the state above has not been flushed yet, so a synchronous call
+          // would build the rig from stale settings. The re-apply effect
+          // below runs it as soon as the new state is committed.
         },
         (err) => {
           console.error(err);
-          setErrorMsg('GLB解析エラー: ' + (err.message || '形式非対応'));
+          setErrorMsg('GLB解析エラー: ' + describeLoadError(err));
           setIsLoading(false);
         }
       );
     } catch (e: any) {
-      setErrorMsg('読み込み失敗: ' + e.message);
+      setErrorMsg('読み込み失敗: ' + describeLoadError(e));
       setIsLoading(false);
     }
   };
@@ -895,10 +919,13 @@ export const GlbMotionStudio: React.FC = () => {
         setUseEmbeddedAnimation(false);
         setEmbeddedClips([]);
         setSelectedEmbeddedClipName(null);
+        // The procedural sample cat is built with named part pivots
+        // (Cat_Leg_*), so the joint-linked presets fully apply to it.
+        setHasPartRig(true);
         setIsModelLoaded(true);
         setIsLoading(false);
         setProgressText('');
-        applyMotionToScene();
+        // Applied by the re-apply effect once this state is committed.
       } catch (err: any) {
         setErrorMsg('サンプル生成エラー: ' + err.message);
         setIsLoading(false);
@@ -1371,9 +1398,19 @@ export const GlbMotionStudio: React.FC = () => {
               <span className="text-xs text-slate-400 font-mono">全{motionPresets.length}種類</span>
             </div>
 
-            <p className="text-xs text-slate-400">
-              ※ 「おすわり」「伏せ」「歩行」は関節連動に対応。サンプル猫では実際に脚が折れ曲がり腰が落ちます！
-            </p>
+            {useEmbeddedAnimation ? (
+              <p className="text-xs text-slate-400">
+                ※ このモデルには埋め込みアニメーションがあるため、そちらを再生しています。プリセットに切り替えると全体モーションが適用されます。
+              </p>
+            ) : hasPartRig ? (
+              <p className="text-xs text-slate-400">
+                ※ 「おすわり」「伏せ」「歩行」は関節連動に対応。このモデルでは実際に脚が折れ曲がり腰が落ちます！
+              </p>
+            ) : (
+              <p className="text-xs text-amber-300/90">
+                ※ このモデルには部位ジョイント（脚・頭の専用ノード）がないため、プリセットはモデル全体の上下動・傾き・回転のみが適用されます。脚や頭が個別に動くのは、サンプル猫など専用ノードを持つモデルだけです。
+              </p>
+            )}
 
             <div className="space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
               {motionPresets.map((preset) => {

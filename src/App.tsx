@@ -79,7 +79,7 @@ export default function App() {
               Tripo3D → 高精度3DプリントSTL変換 & 複数GLB合体スタジオ
             </span>
             <span>•</span>
-            <span>WebAssembly Meshopt解凍 & マニホールド水密ソリッド化</span>
+            <span>WebAssembly Meshopt解凍 & 実寸スケールSTL変換（マニホールド検査付き）</span>
           </div>
 
           <div className="flex items-center gap-4 text-slate-400">
