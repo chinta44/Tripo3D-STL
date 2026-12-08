@@ -24,16 +24,18 @@ const tripoProxyPlugin = (): Plugin => ({
         return;
       }
 
-      const fullUrl = req.url || '';
-      const urlParamIndex = fullUrl.indexOf('url=');
-      let targetUrl = '';
-      if (urlParamIndex !== -1) {
-        targetUrl = decodeURIComponent(fullUrl.slice(urlParamIndex + 4));
-      }
+      const parsed = new URL(req.url || '', 'http://localhost');
+      const targetUrl = parsed.searchParams.get('url') || '';
 
-      const result = await handleProxyModelRequest(targetUrl);
+      const result = await handleProxyModelRequest(targetUrl, {
+        range: typeof req.headers.range === 'string' ? req.headers.range : undefined,
+        resolveOnly: parsed.searchParams.get('resolve') === '1',
+      });
       res.statusCode = result.status;
       res.setHeader('Content-Type', result.contentType);
+      for (const [name, value] of Object.entries(result.headers || {})) {
+        res.setHeader(name, value);
+      }
       if (typeof result.body !== 'string') {
         res.setHeader('Content-Length', result.body.byteLength.toString());
       }

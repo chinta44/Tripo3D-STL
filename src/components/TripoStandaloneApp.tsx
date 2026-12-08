@@ -52,6 +52,72 @@ const MAX_FILE_SIZE_MB = 100;
 const MAX_TRIANGLES_FOR_AUTO_EXPORT = 5_000_000;
 const FETCH_TIMEOUT_MS = 120_000;
 
+/** Extract a human-readable error message from a proxy error response. */
+async function readProxyError(res: Response): Promise<string> {
+  const text = await res.text().catch(() => '');
+  try {
+    const data = JSON.parse(text);
+    if (data?.error) return data.error;
+  } catch {
+    // Not JSON (e.g. a platform error page); fall through to raw text.
+  }
+  const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 200);
+  return `ダウンロードに失敗しました (HTTP ${res.status})${snippet ? `: ${snippet}` : ''}`;
+}
+
+/**
+ * Download a model through the proxy in Range chunks.
+ * Vercel serverless responses are size-capped, so a large GLB (Meshy models
+ * are often tens of MB) cannot be relayed in a single response; fetching it
+ * in ~3.5MB slices keeps every response well under the platform limit.
+ * The Meshy asset CDN sends no CORS headers, so direct browser download
+ * from assets.meshy.ai is not an option.
+ */
+async function downloadViaProxyInChunks(
+  modelUrl: string,
+  signal: AbortSignal,
+  onProgress: (pct: number) => void
+): Promise<ArrayBuffer> {
+  const CHUNK_BYTES = Math.floor(3.5 * 1024 * 1024);
+  const chunks: Uint8Array[] = [];
+  let offset = 0;
+  let total = 0;
+  for (;;) {
+    const res = await fetch(`/api/proxy-model?url=${encodeURIComponent(modelUrl)}`, {
+      signal,
+      headers: { Range: `bytes=${offset}-${offset + CHUNK_BYTES - 1}` },
+    });
+    if (!res.ok) {
+      throw new Error(await readProxyError(res));
+    }
+    if (res.status === 200) {
+      // Upstream ignored the Range header; this body is the whole file.
+      const buf = await res.arrayBuffer();
+      if (offset === 0) return buf;
+      throw new Error('分割ダウンロード中に上流サーバーが範囲指定を受け付けなくなりました。再試行してください。');
+    }
+    const contentRange = res.headers.get('Content-Range') || '';
+    const totalMatch = contentRange.match(/\/(\d+)\s*$/);
+    if (totalMatch) total = Number(totalMatch[1]);
+    const chunk = new Uint8Array(await res.arrayBuffer());
+    if (chunk.byteLength === 0) {
+      throw new Error('分割ダウンロード中に空の応答を受け取りました。再試行してください。');
+    }
+    chunks.push(chunk);
+    offset += chunk.byteLength;
+    if (total > 0) onProgress(Math.min(99, Math.floor((offset / total) * 100)));
+    if (total > 0 && offset >= total) break;
+    if (total === 0 && chunk.byteLength < CHUNK_BYTES) break;
+  }
+  const merged = new Uint8Array(offset);
+  let pos = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return merged.buffer;
+}
+
 interface TripoStandaloneAppProps {
   onSwitchToMerge?: () => void;
   onSwitchToMotion?: () => void;
@@ -573,6 +639,33 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
     const timeoutId = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
     try {
+      // Meshy model pages: resolve the GLB URL via the proxy first, then
+      // download it in Range chunks through the proxy (single-response
+      // relay of a tens-of-MB GLB exceeds Vercel's response size limit,
+      // and assets.meshy.ai has no CORS headers for direct download).
+      const isMeshyPage =
+        /^https?:\/\/([^/]+\.)?meshy\.ai\/.*\/3d-models\/[^/]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/?$/i.test(
+          url
+        ) && !url.includes('assets.meshy.ai');
+      if (isMeshyPage) {
+        const resolveRes = await fetch(`/api/proxy-model?resolve=1&url=${encodeURIComponent(url)}`, {
+          signal: controller.signal,
+        });
+        if (!resolveRes.ok) {
+          throw new Error(await readProxyError(resolveRes));
+        }
+        const { modelUrl } = await resolveRes.json();
+        if (!modelUrl) {
+          throw new Error('MeshyモデルのGLB URLを取得できませんでした。');
+        }
+        const buf = await downloadViaProxyInChunks(modelUrl, controller.signal, setProgressPct);
+        setProgressPct(100);
+        window.clearTimeout(timeoutId);
+        fetchAbortRef.current = null;
+        await processGlbFileBuffer(buf, name);
+        return;
+      }
+
       let fetchUrl = url;
       if (!url.startsWith(window.location.origin)) {
         fetchUrl = `/api/proxy-model?url=${encodeURIComponent(url)}`;
@@ -597,16 +690,9 @@ export const TripoStandaloneApp: React.FC<TripoStandaloneAppProps> = ({ onSwitch
           }
         }
 
-        let errMsg = '';
-        try {
-          const errData = await res.json();
-          errMsg = errData.error;
-        } catch (_) {
-          if (res.status === 404) {
-            errMsg = 'ダウンロードに失敗しました (HTTP 404)。Vercel等の外部ホスティング環境では /api/proxy-model のサーバー機能が必要です。GitHubから最新コードを再デプロイしていただくか、上の点線枠にGLBファイルを直接ドロップしてください。';
-          } else {
-            errMsg = `ダウンロードに失敗しました (HTTP ${res.status})`;
-          }
+        let errMsg = await readProxyError(res);
+        if (res.status === 404 && !errMsg.includes('プロキシ')) {
+          errMsg = 'ダウンロードに失敗しました (HTTP 404)。Vercel等の外部ホスティング環境では /api/proxy-model のサーバー機能が必要です。GitHubから最新コードを再デプロイしていただくか、上の点線枠にGLBファイルを直接ドロップしてください。';
         }
         throw new Error(errMsg);
       }

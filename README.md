@@ -46,4 +46,4 @@ npm run lint    # 型チェック (tsc --noEmit)
 
 アプリのバージョンは `package.json` の `version` と `src/version.ts` の
 `APP_VERSION` が単一の管理元です（画面表示は `APP_VERSION` を参照）。
-現在のバージョンは **v2.6.1** です。
+現在のバージョンは **v2.6.2** です。

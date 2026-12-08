@@ -17,6 +17,15 @@ export interface ProxyResult {
   /** 'application/json' for errors, 'model/gltf-binary' for model data. */
   contentType: string;
   body: string | Uint8Array;
+  /** Extra response headers to pass through (e.g. Content-Range). */
+  headers?: Record<string, string>;
+}
+
+export interface ProxyOptions {
+  /** HTTP Range header value to forward upstream (chunked relay). */
+  range?: string;
+  /** Resolve the model URL only and return it as JSON (no body relay). */
+  resolveOnly?: boolean;
 }
 
 const USER_AGENT =
@@ -52,8 +61,14 @@ function jsonError(status: number, message: string): ProxyResult {
   return { status, contentType: 'application/json', body: JSON.stringify({ error: message }) };
 }
 
-function modelOk(bytes: Uint8Array): ProxyResult {
-  return { status: 200, contentType: 'model/gltf-binary', body: bytes };
+function modelOk(bytes: Uint8Array, status = 200, headers?: Record<string, string>): ProxyResult {
+  return { status, contentType: 'model/gltf-binary', body: bytes, headers };
+}
+
+/** Pass through Content-Range when the upstream honored a Range request. */
+function rangeHeaders(response: Response): Record<string, string> | undefined {
+  const contentRange = response.headers.get('content-range');
+  return contentRange ? { 'Content-Range': contentRange } : undefined;
 }
 
 /** Read a response body with a hard byte cap; throws when the cap is exceeded. */
@@ -97,12 +112,12 @@ interface FetchedUpstream {
 }
 
 /** Fetch an allowlisted URL with timeout + size cap. Throws on any failure. */
-async function fetchUpstream(url: string, maxBytes: number): Promise<FetchedUpstream> {
+async function fetchUpstream(url: string, maxBytes: number, range?: string): Promise<FetchedUpstream> {
   if (!isAllowedUrl(url)) {
     throw new Error('許可されていないドメインのURLです。Tripo3D / Hi3D / Meshy など対応サイトのURLを貼り付けてください。');
   }
   const response = await fetch(url, {
-    headers: { 'User-Agent': USER_AGENT, Accept: '*/*' },
+    headers: { 'User-Agent': USER_AGENT, Accept: '*/*', ...(range ? { Range: range } : {}) },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!response.ok) {
@@ -152,7 +167,7 @@ async function fetchMeshyPublicGlbUrl(taskId: string): Promise<string | null> {
  * Handle one proxy request. `targetUrl` is the raw user-supplied URL.
  * Never throws; failures are returned as JSON error results.
  */
-export async function handleProxyModelRequest(targetUrl: string): Promise<ProxyResult> {
+export async function handleProxyModelRequest(targetUrl: string, options: ProxyOptions = {}): Promise<ProxyResult> {
   try {
     if (!targetUrl) {
       return jsonError(400, 'Target URL parameter is required');
@@ -211,8 +226,19 @@ export async function handleProxyModelRequest(targetUrl: string): Promise<ProxyR
     if (meshyTaskId) {
       const glbUrl = await fetchMeshyPublicGlbUrl(meshyTaskId).catch(() => null);
       if (glbUrl) {
-        const { bytes: modelBytes } = await fetchUpstream(glbUrl, MAX_MODEL_BYTES);
-        return modelOk(modelBytes);
+        if (options.resolveOnly) {
+          return {
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ modelUrl: glbUrl }),
+          };
+        }
+        const { response: modelResponse, bytes: modelBytes } = await fetchUpstream(
+          glbUrl,
+          MAX_MODEL_BYTES,
+          options.range
+        );
+        return modelOk(modelBytes, modelResponse.status, rangeHeaders(modelResponse));
       }
       return jsonError(
         422,
@@ -221,7 +247,7 @@ export async function handleProxyModelRequest(targetUrl: string): Promise<ProxyR
     }
 
     // Fetch upstream resource
-    const { response, bytes } = await fetchUpstream(targetUrl, MAX_MODEL_BYTES);
+    const { response, bytes } = await fetchUpstream(targetUrl, MAX_MODEL_BYTES, options.range);
     const contentType = response.headers.get('content-type') || '';
 
     // If upstream returned an HTML page (like Hi3D, Tripo, or Meshy share page)
@@ -270,11 +296,11 @@ export async function handleProxyModelRequest(targetUrl: string): Promise<ProxyR
       );
     }
 
-    return modelOk(bytes);
+    return modelOk(bytes, response.status, rangeHeaders(response));
   } catch (err: any) {
     if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
       return jsonError(504, '上流サーバーへの接続がタイムアウトしました。時間をおいて再試行してください。');
     }
-    return jsonError(500, err?.message || 'Proxy server error');
+    return jsonError(500, `プロキシ処理でエラーが発生しました: ${err?.message || 'Proxy server error'}`);
   }
 }
