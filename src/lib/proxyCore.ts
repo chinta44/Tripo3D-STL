@@ -112,6 +112,42 @@ async function fetchUpstream(url: string, maxBytes: number): Promise<FetchedUpst
   return { response, bytes };
 }
 
+/** Extract the task UUID from a Meshy model page URL, or null. */
+function extractMeshyTaskId(raw: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== 'meshy.ai' && !host.endsWith('.meshy.ai')) return null;
+  if (host.startsWith('assets.') || host.startsWith('api.') || host.startsWith('cdn.')) return null;
+  const match = parsed.pathname.match(
+    /\/3d-models\/[^/]*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i
+  );
+  return match ? match[1] : null;
+}
+
+/**
+ * Resolve the signed GLB URL for a public Meshy model via the public task
+ * API (no auth). Returns null when the model is not public or has no GLB.
+ */
+async function fetchMeshyPublicGlbUrl(taskId: string): Promise<string | null> {
+  const apiUrl = `https://api.meshy.ai/web/public/tasks/${taskId}`;
+  const { bytes } = await fetchUpstream(apiUrl, MAX_HTML_BYTES);
+  const text = new TextDecoder().decode(bytes);
+  try {
+    const json = JSON.parse(text);
+    const modelUrl = json?.result?.result?.modelUrl;
+    if (typeof modelUrl === 'string' && /\.glb(\?|$)/i.test(modelUrl)) return modelUrl;
+  } catch {
+    // Fall through to regex extraction below.
+  }
+  const match = text.match(/https?:\/\/[^"'\s<>\\]+\.glb(?:\?[^"'\s<>\\]*)?/i);
+  return match ? match[0].replace(/&amp;/g, '&') : null;
+}
+
 /**
  * Handle one proxy request. `targetUrl` is the raw user-supplied URL.
  * Never throws; failures are returned as JSON error results.
@@ -164,6 +200,23 @@ export async function handleProxyModelRequest(targetUrl: string): Promise<ProxyR
       return jsonError(
         400,
         '貼り付けられたURLは3Dモデル（.glb）ではなく、サムネイル画像（.webp / 画像データ）です！Tripo3Dの3Dモデル本体（..._meshopt.glb）のURLを貼り付けてください。'
+      );
+    }
+
+    // Dedicated support for Meshy model pages (meshy.ai/.../3d-models/<slug>-<taskId>).
+    // The page itself is behind a Cloudflare bot challenge (HTTP 403 from
+    // datacenter IPs), so resolve the GLB through Meshy's public task API,
+    // which returns a signed assets.meshy.ai model.glb URL for public models.
+    const meshyTaskId = extractMeshyTaskId(targetUrl);
+    if (meshyTaskId) {
+      const glbUrl = await fetchMeshyPublicGlbUrl(meshyTaskId).catch(() => null);
+      if (glbUrl) {
+        const { bytes: modelBytes } = await fetchUpstream(glbUrl, MAX_MODEL_BYTES);
+        return modelOk(modelBytes);
+      }
+      return jsonError(
+        422,
+        'Meshyの公開モデル情報を取得できませんでした。非公開モデルやログインが必要なモデルの場合は、Meshyの画面で「ワンクリック抽出ブックマーク」をお試しください。'
       );
     }
 
